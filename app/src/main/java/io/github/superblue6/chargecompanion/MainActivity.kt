@@ -224,6 +224,7 @@ class MainActivity : Activity() {
         learning.addView(label("中途拔线也能积累已完成区间。尾段样本不足时，不会把前段的快充速度直接推算到充满。", 12f, secondaryColor), spaced(0, 8))
         content.addView(learning, spaced(12))
         content.addView(field("updated", "", 11f, secondaryColor), spaced(0, 14))
+        content.addView(textAction("电池净电流") { showDiagnostics() }, spaced(4))
         refreshCount = 0
         refreshHome()
     }

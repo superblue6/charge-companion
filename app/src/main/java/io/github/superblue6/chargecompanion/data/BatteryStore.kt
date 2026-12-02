@@ -16,7 +16,7 @@ import java.io.OutputStream
 import java.io.OutputStreamWriter
 
 /** One local database; no telemetry, external storage permission, or network dependency. */
-class BatteryStore private constructor(context: Context) : SQLiteOpenHelper(context, "charging.db", null, 2) {
+class BatteryStore private constructor(private val owner: Context) : SQLiteOpenHelper(owner, "charging.db", null, 2) {
     init {
         setWriteAheadLoggingEnabled(true)
     }
@@ -30,8 +30,12 @@ class BatteryStore private constructor(context: Context) : SQLiteOpenHelper(cont
             "eta_source", "eta_status", "eta_target_kind", "target_percent", "confidence", "gap_ms",
             "charge_rate_uah_min", "rate_source")
         @Volatile private var instance: BatteryStore? = null
-        fun get(context: Context): BatteryStore = instance ?: synchronized(this) {
-            instance ?: BatteryStore(context.applicationContext).also { instance = it }
+        fun get(context: Context): BatteryStore {
+            val application = context.applicationContext
+            instance?.takeIf { it.owner === application }?.let { return it }
+            return synchronized(this) {
+                instance?.takeIf { it.owner === application } ?: BatteryStore(application).also { instance = it }
+            }
         }
     }
 
