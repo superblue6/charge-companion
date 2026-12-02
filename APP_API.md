@@ -1,0 +1,63 @@
+# Android app integration API
+
+All classes use package `io.github.superblue6.chargecompanion` plus the folder suffix below. Plain Android Views, no AndroidX dependency.
+
+## Settings (`data`)
+
+`AppSettings(context).read(): MonitorSettings`; `save(settings: MonitorSettings)` writes a complete immutable settings object.
+
+`MonitorSettings` fields (defaults):
+
+- `targetPercent: Int = 100` (50..100)
+- `invertCurrent: Boolean = false` (raw current is always preserved separately)
+- `iconMode: String = "both"` (`both`, `current`, `eta`)
+- `enableLiveUpdates: Boolean = true` (attempt only on API 36+, system decides promotion)
+- `resumeOnBoot: Boolean = false`
+- `screenOnIntervalSeconds: Int = 5` (2..60)
+- `screenOffIntervalSeconds: Int = 30` (15..60; core rejects gaps over 120 seconds)
+- `chargerProfile: String = "default"` (user label; not an automatically identified charger)
+
+The service reads changes on each sample or battery event; call `MonitorService.refresh(context)` to apply immediately while already running.
+
+## Monitoring (`service`)
+
+- `MonitorService.start(context)` — call from visible user action after explaining notification permission; may throw if Android disallows a background start.
+- `MonitorService.stop(context)` — stop and close active session, detach foreground notification.
+- `MonitorService.refresh(context)` — notify the running service of settings changes; does not start an inactive service.
+- `MonitorService.isRunning: Boolean` — in-process runtime state, not a guarantee against OS termination.
+
+Foreground notification stays visible in standby; no periodic sampling occurs when unplugged. Plugged-in samples default to 5 seconds screen on, 30 seconds screen off. No wake lock: sleep gaps are recorded and excluded from learned segments by core. Optional boot receiver respects `resumeOnBoot` and the last explicitly enabled monitoring state.
+
+## Current UI (`data`)
+
+`AppRuntime.latest: LiveSnapshot?` is volatile. UI may poll using a 2-second Handler. `BatteryReader(context).read(settings)` can obtain a one-off `RawBatteryReading` when monitoring is off.
+
+`LiveSnapshot` fields:
+
+- `reading: io.github.superblue6.chargecompanion.core.BatteryReading`
+- `rawCurrentMicroAmps: Long?`
+- `prediction: io.github.superblue6.chargecompanion.core.EtaPrediction?`
+- `sessionId: Long?`
+- `statusText: String` (Chinese status line)
+- `notificationMode: String` (Chinese diagnostic text; includes ordinary notification, system promotion result, or disabled notification permission)
+- `samplingGapMs: Long?` (actual monotonic delta only when strictly greater than 120,000 ms, matching core's excluded-gap threshold; smaller scheduling delays remain real elapsed observations)
+- `errorMessage: String?`
+
+`RawBatteryReading` contains `reading` and `rawCurrentMicroAmps`.
+
+## History (`data`)
+
+`BatteryStore.get(context)` returns application-context singleton SQLite store.
+
+- `listSessions(limit: Int = 100): List<SessionSummary>`
+- `getSamples(sessionId: Long, limit: Int = 5000): List<StoredSample>`
+- `summary(): HistorySummary`
+- `exportCsv(destination: OutputStream)` — UTF-8 CSV with BOM and a header, all real samples; write via ACTION_CREATE_DOCUMENT stream from UI, preferably on a worker thread.
+
+`SessionSummary`: `id:Long`, `startedAtMs:Long`, `endedAtMs:Long?`, `startPercent:Int?`, `endPercent:Int?`, `source:String`, `profileId:String`, `sampleCount:Int`, `completed:Boolean`, `endReason:String?`.
+
+`HistorySummary`: `sessionCount:Int`, `sampleCount:Int`, `segmentCount:Int`.
+
+`StoredSample`: `id:Long`, `sessionId:Long`, `reading:BatteryReading`, `rawCurrentMicroAmps:Long?`, `etaMs:Long?`, `etaLowMs:Long?`, `etaHighMs:Long?`, `estimateSource:String`, `gapMs:Long?`.
+
+Core API details are in `core/CORE_API.md`. No model values should be interpreted as measured charger-input current or power.

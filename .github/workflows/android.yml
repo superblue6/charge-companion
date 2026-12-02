@@ -1,0 +1,82 @@
+name: Android build and preview
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish a private-repository preview release with the tested debug APK
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Retain the development signing identity between preview builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: charge-companion-debug-signing-v1
+      - name: Test, lint, and build
+        run: ./gradlew --no-daemon :core:test :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Package the tested APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/charge-companion-v0.1.0-debug.apk
+          cd dist
+          sha256sum charge-companion-v0.1.0-debug.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: charge-companion-debug
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verification-reports
+          path: |
+            core/build/reports/tests/
+            core/build/test-results/
+            app/build/reports/tests/
+            app/build/test-results/
+            app/build/reports/lint-results-debug.*
+          if-no-files-found: warn
+
+  publish-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_preview && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: charge-companion-debug
+          path: dist
+      - name: Publish preview without moving an existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.1.0-preview.${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease \
+            --title "充电伴侣 0.1.0 预览版" --notes-file docs/release-notes.md \
+            dist/charge-companion-v0.1.0-debug.apk dist/SHA256SUMS
