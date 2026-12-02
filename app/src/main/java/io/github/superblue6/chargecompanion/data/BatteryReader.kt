@@ -46,6 +46,12 @@ class BatteryReader(context: Context) {
             else -> ChargeState.UNKNOWN
         }
         val rawCurrent = property(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        val chargeCounter = property(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)?.takeIf { it >= 0 }
+        val capacity = if (settings.batteryCapacityMah > 0) settings.batteryCapacityMah * 1000L else {
+            // Charge counter is remaining charge, never full capacity by itself. Avoid low-SOC
+            // division where integer percent rounding would make this approximation unstable.
+            if (percent != null && percent in 20..95) chargeCounter?.let { it * 100L / percent } else null
+        }?.takeIf { it in 1_000_000L..20_000_000L }
         // Keep raw OEM values for diagnostics. Implausible values do not become visible telemetry.
         val current = rawCurrent?.takeIf { it in -100_000_000L..100_000_000L }
             ?.let { if (settings.invertCurrent) -it else it }
@@ -61,12 +67,13 @@ class BatteryReader(context: Context) {
                 currentMicroAmps = current,
                 voltageMilliVolts = extra(BatteryManager.EXTRA_VOLTAGE)?.takeIf { it in 1..30_000 },
                 temperatureDeciCelsius = extra(BatteryManager.EXTRA_TEMPERATURE)?.takeIf { it in -500..1500 },
-                chargeCounterMicroAh = property(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)?.takeIf { it >= 0 },
+                chargeCounterMicroAh = chargeCounter,
                 powerSource = source,
                 chargeState = state,
                 isScreenOn = powerManager?.isInteractive == true,
                 systemRemainingTimeMs = systemEta,
-                profileId = settings.chargerProfile
+                profileId = settings.chargerProfile,
+                batteryCapacityMicroAh = capacity
             ),
             rawCurrentMicroAmps = rawCurrent
         )

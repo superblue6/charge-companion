@@ -18,6 +18,8 @@ data class BatteryReading(
     val isScreenOn: Boolean = false,
     val systemRemainingTimeMs: Long? = null,
     val profileId: String? = null,
+    /** Full battery capacity estimate, not the remaining charge counter; null if unavailable. */
+    val batteryCapacityMicroAh: Long? = null,
 )
 
 /** Only complete, observed five-percentage-point intervals are training samples. */
@@ -41,7 +43,7 @@ enum class EtaStatus {
     ESTIMATING, TARGET_REACHED, SYSTEM_FULL, NOT_PLUGGED,
     PAUSED, LEARNING, DATA_UNAVAILABLE,
 }
-enum class EtaSource { NONE, LEARNED, SYSTEM }
+enum class EtaSource { NONE, LEARNED, SYSTEM, CAPACITY, OBSERVED, MIXED }
 enum class PredictionTarget { TARGET_LEVEL, SYSTEM_FULL }
 enum class Confidence { NONE, LOW, MEDIUM, HIGH }
 

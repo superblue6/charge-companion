@@ -11,10 +11,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Bundle
 import android.os.SystemClock
+import android.net.Uri
+import android.provider.Settings
 import android.util.Log
 import io.github.superblue6.chargecompanion.core.BatteryReading
 import io.github.superblue6.chargecompanion.core.ChargeState
+import io.github.superblue6.chargecompanion.core.ChargeRateEstimator
 import io.github.superblue6.chargecompanion.core.EtaEngine
 import io.github.superblue6.chargecompanion.core.EtaPrediction
 import io.github.superblue6.chargecompanion.core.EtaStatus
@@ -55,8 +59,9 @@ class MonitorService : Service() {
             context.stopService(Intent(context, MonitorService::class.java))
         }
 
-        fun refresh(context: Context) {
-            if (isRunning) context.startService(Intent(context, MonitorService::class.java).setAction(ACTION_REFRESH))
+        fun refresh(context: Context, reloadHistory: Boolean = false) {
+            if (isRunning) context.startService(Intent(context, MonitorService::class.java).setAction(ACTION_REFRESH)
+                .putExtra("reload_history", reloadHistory))
         }
     }
 
@@ -67,11 +72,13 @@ class MonitorService : Service() {
     private lateinit var notifier: ChargeNotifier
     private lateinit var store: BatteryStore
     private lateinit var engine: EtaEngine
+    private val chargeRateEstimator = ChargeRateEstimator()
     private var initialized = false
     private var initializationRequested = false
     private var receiverRegistered = false
     @Volatile private var destroyed = false
     private var activeSessionId: Long? = null
+    private var currentPlugSessionId: Long? = null
     private var completedOnCurrentPlug = false
     private var previousReading: BatteryReading? = null
     private var plannedIntervalMs = 5_000L
@@ -134,7 +141,12 @@ class MonitorService : Service() {
             initializationRequested = true
             worker.post { initialize() }
         } else {
-            worker.post { if (initialized) sampleNow() }
+            val reloadHistory = intent?.action == ACTION_REFRESH && intent.getBooleanExtra("reload_history", false)
+            worker.post {
+                if (!initialized) return@post
+                if (reloadHistory) engine.mergeHistory(store.loadSegments())
+                sampleNow()
+            }
         }
         return START_STICKY
     }
@@ -145,6 +157,17 @@ class MonitorService : Service() {
             store = BatteryStore.get(this)
             store.closeInterruptedSessions()
             engine = EtaEngine(initialSegments = store.loadSegments())
+            if (Build.MANUFACTURER.equals("Xiaomi", ignoreCase = true)) {
+                AppRuntime.xiaomiFocusProtocol = Settings.System.getInt(contentResolver, "notification_focus_protocol", 0)
+                // Xiaomi documents this package-scoped read-only capability query. Execute
+                // under this app's own identity, off the main thread; never change the switch.
+                AppRuntime.xiaomiFocusPermission = runCatching {
+                    contentResolver.call(Uri.parse("content://miui.statusbar.notification.public"),
+                        "canShowFocus", null, Bundle().apply { putString("package", packageName) })
+                        ?.getBoolean("canShowFocus", false)
+                }.getOrNull()
+                Log.i("ChargeCompanion", "XiaomiFocusPermission=${AppRuntime.xiaomiFocusPermission}")
+            }
             initialized = true
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_BATTERY_CHANGED)
@@ -177,15 +200,18 @@ class MonitorService : Service() {
             val plugged = isPlugged(reading)
             val old = previousReading
             val sourceChanged = old != null && (old.powerSource != reading.powerSource || old.profileId != reading.profileId)
-            if (activeSessionId != null && sourceChanged && plugged) {
-                closeActive(reading, "power_source_or_profile_changed")
+            if (sourceChanged) {
+                if (activeSessionId != null && plugged) closeActive(reading, "power_source_or_profile_changed")
+                currentPlugSessionId = null
                 completedOnCurrentPlug = false
             }
             if (!plugged) {
                 closeActive(reading, if (reading.powerSource == PowerSource.NONE) "unplugged" else "power_source_unavailable")
+                currentPlugSessionId = null
                 completedOnCurrentPlug = false
             } else if (activeSessionId == null && (!completedOnCurrentPlug || reading.chargeState == ChargeState.CHARGING)) {
                 activeSessionId = store.beginSession(reading)
+                currentPlugSessionId = activeSessionId
                 completedOnCurrentPlug = false
             }
 
@@ -199,9 +225,10 @@ class MonitorService : Service() {
                 reading = reading,
                 rawCurrentMicroAmps = raw.rawCurrentMicroAmps,
                 prediction = result.prediction,
-                sessionId = activeSessionId,
+                sessionId = currentPlugSessionId,
                 statusText = statusText(result.prediction),
-                samplingGapMs = gap
+                samplingGapMs = gap,
+                chargeRate = chargeRateEstimator.observe(reading)
             )
             activeSessionId?.let { store.recordSample(it, snapshot, result.segmentsAdded) }
             if (plugged && reading.chargeState == ChargeState.FULL) {
@@ -220,7 +247,9 @@ class MonitorService : Service() {
             }
         } catch (failure: Exception) {
             reportFailure("本次读取或保存失败；保留已有记录，稍后重试。", failure)
-            if (previousReading?.let { isPlugged(it) } == true) worker.postDelayed(poll, 30_000L)
+            // A failed first read has no previous power state. Retry it as well; a successful
+            // unplugged read returns to broadcast-only standby without scheduling another poll.
+            if (!destroyed) worker.postDelayed(poll, 30_000L)
         }
     }
 

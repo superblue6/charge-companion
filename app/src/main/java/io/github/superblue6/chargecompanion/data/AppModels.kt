@@ -2,6 +2,7 @@ package io.github.superblue6.chargecompanion.data
 
 import io.github.superblue6.chargecompanion.core.BatteryReading
 import io.github.superblue6.chargecompanion.core.EtaPrediction
+import io.github.superblue6.chargecompanion.core.ChargeRate
 
 data class RawBatteryReading(val reading: BatteryReading, val rawCurrentMicroAmps: Long?)
 
@@ -13,11 +14,24 @@ data class LiveSnapshot(
     val statusText: String,
     val notificationMode: String = "普通通知",
     val samplingGapMs: Long? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val chargeRate: ChargeRate? = null
 )
 
 object AppRuntime {
     @Volatile var latest: LiveSnapshot? = null
+        set(value) { field = value; islandPresentationChanged?.invoke() }
+    // UI-only debug fixtures never enter latest, the estimator, or the history database.
+    @Volatile var islandPreviewSnapshot: LiveSnapshot? = null
+        set(value) { field = value; islandPresentationChanged?.invoke() }
+    @Volatile var islandPreviewActive: Boolean = false
+        set(value) { field = value; islandPresentationChanged?.invoke() }
+    @Volatile var islandPresentationChanged: (() -> Unit)? = null
+    @Volatile var customIslandVisible: Boolean = false
+    @Volatile var xiaomiFocusPermission: Boolean? = null
+    @Volatile var xiaomiFocusProtocol: Int = 0
+    @Volatile var preferNativeIslandPreview: Boolean = false
+    @Volatile var animateIslandPreview: Boolean = false
 }
 
 data class SessionSummary(

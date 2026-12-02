@@ -2,6 +2,8 @@
 
 All classes use package `io.github.superblue6.chargecompanion` plus the folder suffix below. Plain Android Views, no AndroidX dependency.
 
+Debug builds use application ID `io.github.superblue6.chargecompanion.debug` and version suffix `-dev` so they can coexist with the original app. The original app installed on this device has a different signing certificate and is not overwritten by the local debug build.
+
 ## Settings (`data`)
 
 `AppSettings(context).read(): MonitorSettings`; `save(settings: MonitorSettings)` writes a complete immutable settings object.
@@ -9,13 +11,14 @@ All classes use package `io.github.superblue6.chargecompanion` plus the folder s
 `MonitorSettings` fields (defaults):
 
 - `targetPercent: Int = 100` (50..100)
-- `invertCurrent: Boolean = false` (raw current is always preserved separately)
-- `iconMode: String = "both"` (`both`, `current`, `eta`)
+- `invertCurrent: Boolean = false` (the Xiaomi `25019PNF3C` device default is calibrated to `true`; an explicit saved choice wins, and raw signed current is always preserved separately)
+- `iconMode: String = "both"` (`both`, `current`, `eta`; the legacy `current` key now selects charge rate in mAh/minute)
 - `enableLiveUpdates: Boolean = true` (attempt only on API 36+, system decides promotion)
 - `resumeOnBoot: Boolean = false`
 - `screenOnIntervalSeconds: Int = 5` (2..60)
 - `screenOffIntervalSeconds: Int = 30` (15..60; core rejects gaps over 120 seconds)
 - `chargerProfile: String = "default"` (user label; not an automatically identified charger)
+- `batteryCapacityMah: Int = 0` (0 means automatic estimation; explicit values 1000..20,000 mAh; Xiaomi `25019PNF3C` defaults to 6000 mAh)
 
 The service reads changes on each sample or battery event; call `MonitorService.refresh(context)` to apply immediately while already running.
 
@@ -42,8 +45,13 @@ Foreground notification stays visible in standby; no periodic sampling occurs wh
 - `notificationMode: String` (Chinese diagnostic text; includes ordinary notification, system promotion result, or disabled notification permission)
 - `samplingGapMs: Long?` (actual monotonic delta only when strictly greater than 120,000 ms, matching core's excluded-gap threshold; smaller scheduling delays remain real elapsed observations)
 - `errorMessage: String?`
+- `chargeRate: io.github.superblue6.chargecompanion.core.ChargeRate?`
 
 `RawBatteryReading` contains `reading` and `rawCurrentMicroAmps`.
+
+`chargeRate` is the signed battery-side rate in µAh/minute; the main display and numeric notifications divide by 1000 to show mAh/minute. `CHARGE_COUNTER` uses a 15-second-or-longer interval within the last 60 seconds, otherwise `CURRENT` converts calibrated µA by dividing by 60. Non-charging or unavailable rates are null. This is net charge flow, not charger-input current or power.
+
+`BatteryReader` supplies `reading.batteryCapacityMicroAh` from the configured full capacity, or estimates it from charge counter and SOC only at 20..95%. ETA prefers complete learned history, then an applicable system full estimate, then a separately labelled `CAPACITY` approximation using positive net current. Capacity estimates have low confidence and no empirical bounds; they do not create learned segments.
 
 ## History (`data`)
 
@@ -51,6 +59,7 @@ Foreground notification stays visible in standby; no periodic sampling occurs wh
 
 - `listSessions(limit: Int = 100): List<SessionSummary>`
 - `getSamples(sessionId: Long, limit: Int = 5000): List<StoredSample>`
+- `getRecentSamples(sessionId: Long, limit: Int = 150): List<StoredSample>` — newest samples returned in chronological order, used by the live chart even in long sessions.
 - `summary(): HistorySummary`
 - `exportCsv(destination: OutputStream)` — UTF-8 CSV with BOM and a header, all real samples; write via ACTION_CREATE_DOCUMENT stream from UI, preferably on a worker thread.
 

@@ -8,7 +8,8 @@ import kotlin.math.roundToLong
 
 /**
  * Local, inspectable five-point learning model. Calls are intended to be serialized by the app.
- * There is no current/capacity shortcut and no extrapolation into unobserved future SOC bins.
+ * Missing history can fall back to an explicitly separate capacity/current approximation;
+ * that approximation never creates learned segments or claims to model charging taper.
  */
 class EtaEngine(
     initialSegments: List<ChargeSegment> = emptyList(),
@@ -18,23 +19,35 @@ class EtaEngine(
     private val netDischargeGuard = NetDischargeGuard(recorderConfig)
     private val history = linkedMapOf<String, ChargeSegment>()
     private val liveSegments = mutableListOf<ChargeSegment>()
+    private val recentCapacityReadings = ArrayDeque<BatteryReading>()
+    private val recentProgress = RecentChargeProgress()
 
     init {
-        initialSegments.filter(::isValid).sortedBy { it.endTimestampEpochMs }.forEach {
+        mergeHistory(initialSegments)
+    }
+
+    fun mergeHistory(segments: List<ChargeSegment>) {
+        segments.filter(::isValid).sortedBy { it.endTimestampEpochMs }.forEach {
             history.putIfAbsent(it.id, it)
         }
     }
 
     fun record(reading: BatteryReading, targetPercent: Int = 100): ObservationResult {
         require(targetPercent in 1..100) { "targetPercent must be in 1..100" }
+        observeCapacityCurrent(reading)
         if (netDischargeGuard.observe(reading)) {
             recorder.discardIncompleteRun()
             liveSegments.clear()
+            recentProgress.reset()
             return ObservationResult(emptyList(), predict(reading, targetPercent))
         }
         val runBefore = recorder.runGeneration
         val added = recorder.onReading(reading).filter(::isValid).filter { it.id !in history }
-        if (recorder.runGeneration != runBefore) liveSegments.clear()
+        if (recorder.runGeneration != runBefore) {
+            liveSegments.clear()
+            recentProgress.reset()
+        }
+        recentProgress.observe(reading)
         added.forEach {
             history[it.id] = it
             liveSegments += it
@@ -49,6 +62,8 @@ class EtaEngine(
         liveSegments.clear()
         recorder.reset()
         netDischargeGuard.reset()
+        recentCapacityReadings.clear()
+        recentProgress.reset()
     }
 
     fun predict(reading: BatteryReading, targetPercent: Int = 100): EtaPrediction {
@@ -100,29 +115,47 @@ class EtaEngine(
             }
             binStart += 5
         }
-        val used = bins.flatMap { it.candidates }.distinctBy { it.segment.id }
-        val coveredPoints = bins.filter { it.candidates.isNotEmpty() }.sumOf { it.points }
+        val matchingBins = bins.map { bin ->
+            bin.copy(candidates = bin.candidates.filter { isCloseContext(it.segment, reading) })
+        }
+        val used = matchingBins.flatMap { it.candidates }.distinctBy { it.segment.id }
+        val coveredPoints = matchingBins.filter { it.candidates.isNotEmpty() }.sumOf { it.points }
         val coverage = 100.0 * coveredPoints / (targetPercent - level)
         val segmentCount = used.size
         val sessionCount = used.map { it.segment.sessionId }.distinct().size
-        if (bins.any { it.candidates.isEmpty() }) {
-            return fallback(reading, targetPercent, segmentCount, sessionCount, coverage)
+        val learnedBins = if (matchingBins.all { it.candidates.isNotEmpty() }) matchingBins else {
+            val fallback = fallback(reading, targetPercent, segmentCount, sessionCount, coverage)
+            if (fallback.source == EtaSource.SYSTEM || fallback.source == EtaSource.OBSERVED) return fallback
+            bridgeInteriorGap(matchingBins, coveredPoints)?.let { estimate ->
+                return fallback.copy(status = EtaStatus.ESTIMATING, source = EtaSource.MIXED,
+                    remainingTimeMs = estimate, confidence = Confidence.LOW)
+            }
+            if (fallback.remainingTimeMs != null) return fallback
+            // Compatible history can still give a low confidence estimate if telemetry has no answer.
+            val referenceBins = bins.zip(matchingBins) { bin, matching ->
+                val samePower = bin.candidates.filter { it.segment.powerSource == reading.powerSource }
+                when {
+                    matching.candidates.isNotEmpty() -> matching
+                    samePower.isNotEmpty() -> bin.copy(candidates = samePower)
+                    else -> bin
+                }
+            }
+            if (referenceBins.any { it.candidates.isEmpty() }) return fallback
+            referenceBins
         }
 
         val liveRatio = liveCorrection(reading, past)
         var baselineTotal = 0.0
         var correctedTotal = 0.0
-        for (bin in bins) {
-            val baseline = weightedQuantile(
-                bin.candidates.map { WeightedValue(it.segment.durationMs / 5.0, it.weight) }, 0.5,
-            ) * bin.points
+        for (bin in learnedBins) {
+            val baseline = typicalTimePerPoint(bin) * bin.points
             val distance = max(0, bin.start - level)
             val influence = exp(-distance / 15.0)
             baselineTotal += baseline
             correctedTotal += baseline * (1.0 + influence * (liveRatio - 1.0))
         }
         val remaining = correctedTotal.roundToLong().coerceAtLeast(1_000L)
-        val minSessionsPerBin = bins.minOf { bin ->
+        val minSessionsPerBin = learnedBins.minOf { bin ->
             val significantWeight = bin.candidates.maxOf { it.weight } * 0.15
             bin.candidates.filter {
                 it.weight >= significantWeight && isCloseContext(it.segment, reading)
@@ -134,7 +167,9 @@ class EtaEngine(
             minSessionsPerBin >= 3 -> Confidence.MEDIUM
             else -> Confidence.LOW
         }
-        val range = empiricalRange(bins, correctedTotal / baselineTotal, remaining)
+        val range = if (coveredPoints == targetPercent - level)
+            empiricalRange(learnedBins, correctedTotal / baselineTotal, remaining) else null
+        val learnedSegments = learnedBins.flatMap { it.candidates }.map { it.segment }.distinctBy { it.id }
         return EtaPrediction(
             status = EtaStatus.ESTIMATING,
             source = EtaSource.LEARNED,
@@ -144,8 +179,8 @@ class EtaEngine(
             lowerBoundMs = range?.first,
             upperBoundMs = range?.second,
             confidence = confidence,
-            observedSegmentCount = segmentCount,
-            observedSessionCount = sessionCount,
+            observedSegmentCount = learnedSegments.size,
+            observedSessionCount = learnedSegments.map { it.sessionId }.distinct().size,
             coveredRemainingPercent = coverage,
         )
     }
@@ -153,6 +188,20 @@ class EtaEngine(
     private data class WeightedSegment(val segment: ChargeSegment, val weight: Double)
     private data class WeightedValue(val value: Double, val weight: Double)
     private data class Bin(val start: Int, val points: Int, val candidates: List<WeightedSegment>)
+
+    private fun typicalTimePerPoint(bin: Bin): Double = weightedQuantile(
+        bin.candidates.map { WeightedValue(it.segment.durationMs / 5.0, it.weight) }, 0.5,
+    )
+
+    /** A single small gap can be estimated from both neighbors, including the actual slow tail. */
+    private fun bridgeInteriorGap(bins: List<Bin>, coveredPoints: Int): Long? {
+        val missing = bins.indices.filter { bins[it].candidates.isEmpty() }.singleOrNull() ?: return null
+        if (missing == 0 || missing == bins.lastIndex || coveredPoints < 2 * bins[missing].points) return null
+        val gapPace = (typicalTimePerPoint(bins[missing - 1]) + typicalTimePerPoint(bins[missing + 1])) / 2.0
+        return bins.mapIndexed { index, bin ->
+            (if (index == missing) gapPace else typicalTimePerPoint(bin)) * bin.points
+        }.sum().roundToLong().coerceAtLeast(1_000L)
+    }
 
     private fun fallback(
         reading: BatteryReading,
@@ -163,17 +212,73 @@ class EtaEngine(
     ): EtaPrediction {
         val system = reading.systemRemainingTimeMs
             ?.takeIf { targetPercent == 100 && it in 1L..604_800_000L }
+        val observed = if (system == null) recentProgress.remainingTime(reading, targetPercent - checkNotNull(reading.levelPercent)) else null
+        val capacity = if (system == null && observed == null) capacityRemainingTime(reading, targetPercent) else null
+        val remaining = system ?: observed ?: capacity
         return EtaPrediction(
-            status = if (system == null) EtaStatus.LEARNING else EtaStatus.ESTIMATING,
-            source = if (system == null) EtaSource.NONE else EtaSource.SYSTEM,
+            status = if (remaining == null) EtaStatus.LEARNING else EtaStatus.ESTIMATING,
+            source = when {
+                system != null -> EtaSource.SYSTEM
+                observed != null -> EtaSource.OBSERVED
+                capacity != null -> EtaSource.CAPACITY
+                else -> EtaSource.NONE
+            },
             target = if (system == null) PredictionTarget.TARGET_LEVEL else PredictionTarget.SYSTEM_FULL,
             targetPercent = targetPercent,
-            remainingTimeMs = system,
-            confidence = if (system == null) Confidence.NONE else Confidence.LOW,
+            remainingTimeMs = remaining,
+            confidence = if (remaining == null) Confidence.NONE else Confidence.LOW,
             observedSegmentCount = segmentCount,
             observedSessionCount = sessionCount,
             coveredRemainingPercent = coverage,
         )
+    }
+
+    /** Only record() mutates the short window; a later sample cannot affect an old predict(). */
+    private fun observeCapacityCurrent(reading: BatteryReading) {
+        val previous = recentCapacityReadings.lastOrNull()
+        val current = reading.currentMicroAmps
+        val level = reading.levelPercent
+        if (reading == previous) return
+        if (reading.chargeState != ChargeState.CHARGING ||
+            reading.powerSource in setOf(PowerSource.NONE, PowerSource.UNKNOWN) ||
+            reading.elapsedRealtimeMs < 0 || level == null || level !in 0..100 ||
+            current == null || current !in 1L..100_000_000L
+        ) {
+            recentCapacityReadings.clear()
+            return
+        }
+        if (previous != null) {
+            val elapsedDelta = reading.elapsedRealtimeMs - previous.elapsedRealtimeMs
+            val wallDelta = reading.timestampEpochMs - previous.timestampEpochMs
+            if (elapsedDelta <= 0 || elapsedDelta > CAPACITY_WINDOW_MS ||
+                abs(wallDelta.toDouble() - elapsedDelta) > recorderConfig.maxWallClockDriftMs ||
+                previous.powerSource != reading.powerSource || previous.profileId != reading.profileId
+            ) recentCapacityReadings.clear()
+        }
+        recentCapacityReadings.addLast(reading)
+        while (recentCapacityReadings.first().elapsedRealtimeMs < reading.elapsedRealtimeMs - CAPACITY_WINDOW_MS ||
+            recentCapacityReadings.size > 31
+        ) recentCapacityReadings.removeFirst()
+    }
+
+    private fun capacityRemainingTime(reading: BatteryReading, targetPercent: Int): Long? {
+        val capacity = reading.batteryCapacityMicroAh?.takeIf { it in 100_000L..100_000_000L } ?: return null
+        val current = reading.currentMicroAmps?.takeIf { it in 1L..100_000_000L } ?: return null
+        val level = reading.levelPercent ?: return null
+        // Use the window only for its exact latest observation. Standalone or historical
+        // predict() calls use their own current instead of borrowing future observations.
+        val smoothedCurrent = if (recentCapacityReadings.lastOrNull() == reading) {
+            recentCapacityReadings.map { checkNotNull(it.currentMicroAmps).toDouble() }.average()
+        } else current.toDouble()
+        val estimate = capacity.toDouble() * (targetPercent - level) / 100.0 / smoothedCurrent * 3_600_000.0
+        if (!estimate.isFinite() || estimate <= 0 || estimate > 604_800_000.0) return null
+        // Low confidence, with no fabricated empirical range: this assumes unchanged net
+        // current and cannot account for future temperature limits or taper near full.
+        return estimate.roundToLong().coerceAtLeast(1_000L)
+    }
+
+    private companion object {
+        const val CAPACITY_WINDOW_MS = 60_000L
     }
 
     private fun contextWeight(segment: ChargeSegment, reading: BatteryReading): Double {
@@ -201,7 +306,7 @@ class EtaEngine(
     /** Many old or mismatched sessions must not imply high confidence in a new condition. */
     private fun isCloseContext(segment: ChargeSegment, reading: BatteryReading): Boolean =
         segment.powerSource == reading.powerSource &&
-            (reading.profileId == null || segment.profileId == reading.profileId) &&
+            segment.profileId == reading.profileId &&
             segment.meanTemperatureDeciCelsius != null && reading.temperatureDeciCelsius != null &&
             abs(segment.meanTemperatureDeciCelsius - reading.temperatureDeciCelsius) <= 50.0 &&
             abs(segment.screenOnFraction - if (reading.isScreenOn) 1.0 else 0.0) <= 0.5 &&
@@ -217,7 +322,7 @@ class EtaEngine(
         var expected = 0.0
         for (live in recent) {
             val prior = past.filter {
-                it.sessionId != live.sessionId && it.startLevelPercent == live.startLevelPercent
+                it.sessionId != live.sessionId && it.startLevelPercent == live.startLevelPercent && isCloseContext(it, reading)
             }.mapNotNull {
                 val weight = contextWeight(it, reading)
                 if (weight > 1e-8) WeightedValue(it.durationMs.toDouble(), weight) else null

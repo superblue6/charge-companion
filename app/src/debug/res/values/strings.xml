@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">充电伴侣（调试）</string>
+    <string name="island_preview_running">正在模拟：%1$s\n\n按 Home 返回桌面观察灵动岛；点击通知可回到这里。结束预览后恢复进入前的监测状态。</string>
+    <string name="island_preview_failed">预览未能启动：%1$s。请点击“结束预览并恢复监测”。</string>
+</resources>

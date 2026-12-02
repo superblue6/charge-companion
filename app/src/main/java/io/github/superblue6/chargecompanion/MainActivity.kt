@@ -63,6 +63,7 @@ class MainActivity : Activity() {
     private var chart: ChargeTrendView? = null
     private var monitorButton: Button? = null
     private var pendingStart = false
+    private val previewRateEstimator = ChargeRateEstimator()
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -135,7 +136,7 @@ class MainActivity : Activity() {
         val header = column().apply { setPadding(dp(24), dp(22), dp(24), dp(12)) }
         header.addView(label("CHARGE COMPANION", 10f, secondaryColor).apply { letterSpacing = 0.14f })
         header.addView(label("充电伴侣", 28f, textColor, true), spaced(0, 6))
-        header.addView(label("看见电流，也看见还需要多久", 13f, secondaryColor), spaced(0, 5))
+        header.addView(label("每分钟充入多少，还要多久", 13f, secondaryColor), spaced(0, 5))
         root.addView(header)
         pageScroll = ScrollView(this).apply { isFillViewport = true; clipToPadding = false }
         content = column().apply { setPadding(dp(20), dp(8), dp(20), dp(24)) }
@@ -181,8 +182,8 @@ class MainActivity : Activity() {
     private fun buildHome() {
         val hero = card(Color.parseColor("#173F32"), 24)
         hero.addView(field("state", "读取电池状态…", 13f, Color.parseColor("#BFD8CA")))
-        hero.addView(field("current", "— A", 48f, Color.WHITE, true), spaced(0, 16))
-        hero.addView(label("电池净电流", 13f, Color.parseColor("#C1D9CD")), spaced(0, 3))
+        hero.addView(field("rate", "— mAh/m", 40f, Color.WHITE, true), spaced(0, 16))
+        hero.addView(label("每分钟充入电量", 13f, Color.parseColor("#C1D9CD")), spaced(0, 3))
         meter = LevelMeter(this, Color.parseColor("#A9E0BF"), Color.parseColor("#365C49"))
         hero.addView(meter, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(23) })
         hero.addView(field("level", "—%  →  100%", 14f, Color.parseColor("#E1EFE7"), true), spaced(0, 12))
@@ -194,7 +195,7 @@ class MainActivity : Activity() {
         etaTitle.addView(field("source", "等待数据", 11f, accentColor))
         eta.addView(etaTitle)
         eta.addView(field("eta", "开始记录后估算", 29f, textColor, true), spaced(0, 12))
-        eta.addView(field("range", "本机逐段学习；没有历史时会参考系统估算。", 12f, secondaryColor), spaced(0, 7))
+        eta.addView(field("range", "本机逐段学习；历史不足时参考系统或电池容量估算。", 12f, secondaryColor), spaced(0, 7))
         content.addView(eta, spaced(14))
 
         val metrics = row()
@@ -239,7 +240,8 @@ class MainActivity : Activity() {
         val stale = live != null && sampleAgeMs > 120_000
         monitorButton?.text = if (active) "停止监测" else "开启充电监测"
         fields["state"]?.text = reading?.let { "${powerSourceName(it.powerSource)} · ${stateName(it.chargeState)}" } ?: "电池数据暂不可用"
-        fields["current"]?.text = reading?.currentMicroAmps?.let { String.format(Locale.US, "%.2f A", it / 1_000_000.0) } ?: "— A"
+        val rate = live?.chargeRate ?: if (live == null && reading != null) previewRateEstimator.observe(reading) else null
+        fields["rate"]?.text = rate?.let { String.format(Locale.US, "%.1f mAh/m", it.microAhPerMinute / 1000.0) } ?: "— mAh/m"
         val level = reading?.levelPercent
         fields["level"]?.text = "${level?.toString() ?: "—"}%  →  ${preferences.targetPercent}%"
         meter?.setLevel(level)
@@ -253,6 +255,9 @@ class MainActivity : Activity() {
         fields["source"]?.text = when (prediction?.source) {
             EtaSource.LEARNED -> "本机学习"
             EtaSource.SYSTEM -> "系统参考 · 至满充"
+            EtaSource.CAPACITY -> "容量估算"
+            EtaSource.OBSERVED -> "本次进度估算"
+            EtaSource.MIXED -> "历史与缺口估算"
             else -> "等待数据"
         }
         fields["range"]?.text = if (stale) "上一次采样已超过 2 分钟，暂停显示过时的预测。" else prediction?.let {
@@ -262,14 +267,18 @@ class MainActivity : Activity() {
             "${live?.notificationMode ?: "监测已开启"} · ${if (reading?.powerSource == PowerSource.NONE) "拔电待命，不轮询电池" else "熄屏后降低采样频率"}"
         } else appSettings.lastError() ?: "开启后保留一条安静的监测通知；充电时记录，拔电后待命。"
         fields["updated"]?.text = reading?.let {
-            "读数 ${time(it.timestampEpochMs, "HH:mm:ss")} · 电流和功率均为电池侧净值" +
+            "读数 ${time(it.timestampEpochMs, "HH:mm:ss")} · " + when (rate?.source) {
+                ChargeRateSource.CHARGE_COUNTER -> "充入速度按电荷计数变化计算"
+                ChargeRateSource.CURRENT -> "充入速度暂按净电流折算"
+                else -> "等待有效的充电读数"
+            } +
                 if (live?.samplingGapMs != null) "\n检测到采样间断，间断区间不用于学习。" else ""
         } ?: ""
         if (refreshCount++ % 5 == 0) {
             worker.execute {
                 val summary = runCatching { store.summary() }.getOrNull()
                 val session = live?.sessionId
-                val points = if (session != null) runCatching { store.getSamples(session).takeLast(150) }.getOrDefault(emptyList()) else emptyList()
+                val points = if (session != null) runCatching { store.getRecentSamples(session) }.getOrDefault(emptyList()) else emptyList()
                 runOnUiThread {
                     if (!isFinishing && page == 0) {
                         fields["learning"]?.text = summary?.let { "${it.sessionCount} 次记录  ·  ${it.segmentCount} 个学习区间  ·  ${it.sampleCount} 条读数" } ?: "暂无历史数据"
@@ -298,8 +307,13 @@ class MainActivity : Activity() {
             val finish = time(measuredAtMs + remaining, "HH:mm")
             val window = if (low != null && high != null)
                 "约 ${minutes(low)}–${minutes(high)} 分钟 · " else ""
-            return window + "预计 $finish ${if (prediction.target == PredictionTarget.SYSTEM_FULL) "系统满充" else "达到目标"}" +
-                if (prediction.source == EtaSource.LEARNED) "\n参考 ${prediction.observedSessionCount} 次记录；区间为经验范围。" else "\n系统提供的参考值；尚未形成完整的个人曲线。"
+            return window + "预计 $finish ${if (prediction.target == PredictionTarget.SYSTEM_FULL) "系统满充" else "达到目标"}" + when (prediction.source) {
+                EtaSource.LEARNED -> "\n参考 ${prediction.observedSessionCount} 次记录；区间为经验范围。"
+                EtaSource.CAPACITY -> "\n按电池容量与近期净电流粗估；尾段降速时会延长。"
+                EtaSource.OBSERVED -> "\n根据本次最近几个百分点的实际耗时粗估。"
+                EtaSource.MIXED -> "\n参考相似历史区间，中间缺少的一段按相邻区间粗估。"
+                else -> "\n系统提供的参考值；尚未形成完整的个人曲线。"
+            }
         }
         return when (prediction.status) {
             EtaStatus.TARGET_REACHED -> "预测目标已经达到。系统是否停止充电，以系统充电状态为准。"
@@ -350,6 +364,7 @@ class MainActivity : Activity() {
     private fun buildHistory() {
         val top = row()
         top.addView(label("充电记录", 20f, textColor, true), LinearLayout.LayoutParams(0, -2, 1f))
+        top.addView(textAction("导入记录") { importHistory() })
         top.addView(textAction("导出 CSV") { exportHistory() })
         content.addView(top, spaced(0, 8))
         content.addView(label("每一次接电都是一个真实记录。", 13f, secondaryColor), spaced(0, 7))
@@ -433,18 +448,30 @@ class MainActivity : Activity() {
                 else numberDialog("预测目标", preferences.targetPercent, 50..100) { value -> updatePreferences { it.copy(targetPercent = value) } }
             }.show()
         }
-        settingRow("状态栏数字", when (preferences.iconMode) { "current" -> "仅电流"; "eta" -> "仅剩余时间"; else -> "上下两行：电流 / 剩余时间" }) {
-            AlertDialog.Builder(this).setTitle("数字图标内容")
-                .setItems(arrayOf("电流 + 剩余时间", "只显示电流", "只显示剩余时间")) { _, index ->
+        settingRow("状态栏与灵动岛", when (preferences.iconMode) { "current" -> "仅充入速度（mAh/分钟）"; "eta" -> "仅剩余时间"; else -> "充入速度优先 · 图标同时显示剩余时间" }) {
+            AlertDialog.Builder(this).setTitle("显示内容")
+                .setItems(arrayOf("充入速度 + 剩余时间", "只显示充入速度", "只显示剩余时间")) { _, index ->
                     updatePreferences { it.copy(iconMode = listOf("both", "current", "eta")[index]) }
                 }.show()
         }
-        toggleRow("尝试实时通知胶囊", "Android 16 及以上可尝试；系统决定位置和是否展示。", preferences.enableLiveUpdates) {
+        toggleRow("灵动岛实时显示", "收起看关键数字，展开看电量与估算；由系统决定是否展示。", preferences.enableLiveUpdates) {
             updatePreferences(false) { old -> old.copy(enableLiveUpdates = it) }
+        }
+        settingRow("自绘充电岛", "大剩余时间、小功率与独立小单位 · 点此预览和开启") {
+            startActivity(Intent(this, io.github.superblue6.chargecompanion.island.IslandSettingsActivity::class.java))
         }
         settingRow("通知权限", if (getSystemService(NotificationManager::class.java).areNotificationsEnabled()) "已允许 · 点此调整显示方式" else "未允许，状态栏数字无法显示") { openNotificationSettings() }
 
         sectionTitle("充电与采样")
+        settingRow("电池容量", if (preferences.batteryCapacityMah > 0) "${preferences.batteryCapacityMah} mAh · 历史不足时用于粗估" else "自动 · 按电荷计数与电量粗估容量") {
+            AlertDialog.Builder(this).setTitle("电池容量")
+                .setItems(arrayOf("6000 mAh", "5410 mAh", "自动估算", "自定义")) { _, index ->
+                    if (index < 3) updatePreferences { it.copy(batteryCapacityMah = listOf(6000, 5410, 0)[index]) }
+                    else numberDialog("电池容量（mAh）", preferences.batteryCapacityMah.takeIf { it > 0 } ?: 6000, 1000..20_000) { value ->
+                        updatePreferences { it.copy(batteryCapacityMah = value) }
+                    }
+                }.show()
+        }
         settingRow("当前充电配置", "${profileLabel(preferences.chargerProfile)} · 手动标签，不自动识别充电器") {
             val edit = EditText(this).apply {
                 setSingleLine(true)
@@ -497,9 +524,11 @@ class MainActivity : Activity() {
         val promoted = if (Build.VERSION.SDK_INT >= 36) runCatching { manager.canPostPromotedNotifications().toString() }.getOrDefault("无法读取") else "Android版本不支持"
         val info = "设备：${Build.MANUFACTURER} ${Build.MODEL}\nAndroid：${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}\n" +
             "通知权限：${manager.areNotificationsEnabled()}\n实时通知资格：$promoted\n监测进程：${MonitorService.isRunning}\n\n" +
+            "小米图文岛权限：${AppRuntime.xiaomiFocusPermission?.toString() ?: "未查询或接口不可用"}\n" +
             "原始电流：${raw?.rawCurrentMicroAmps?.let { "$it µA" } ?: "不可用"}\n" +
             "规范化电流：${reading?.currentMicroAmps?.let { "$it µA" } ?: "不可用"}\n" +
             "电荷计数：${reading?.chargeCounterMicroAh?.let { "$it µAh" } ?: "不可用"}\n" +
+            "估算所用容量：${reading?.batteryCapacityMicroAh?.let { "${it / 1000} mAh" } ?: "不可用"}\n" +
             "系统剩余时间：${reading?.systemRemainingTimeMs?.let { "${minutes(it)} 分钟" } ?: "不可用"}\n" +
             "充电状态：${reading?.chargeState}\n供电类别：${reading?.powerSource}\n\n" +
             "资格查询不代表系统一定展示胶囊。原始符号是否符合本机实际行为，需要对照充放电趋势确认。"
@@ -512,6 +541,15 @@ class MainActivity : Activity() {
         appSettings.save(transform(appSettings.read()))
         MonitorService.refresh(this)
         if (rebuild) renderPage()
+    }
+
+    private fun importHistory() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(intent, 202)
     }
 
     private fun exportHistory() {
@@ -527,8 +565,31 @@ class MainActivity : Activity() {
     @Deprecated("Platform Activity result callback retained to avoid an unnecessary UI runtime dependency")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 201 || resultCode != RESULT_OK) return
+        if (requestCode !in 201..202 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
+        if (requestCode == 202) {
+            worker.execute {
+                val result = runCatching {
+                    contentResolver.openInputStream(uri)?.use { store.importHistory(it) } ?: error("无法打开历史备份")
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    result.onSuccess { imported ->
+                        runCatching { MonitorService.refresh(this, reloadHistory = true) }
+                        if (page == 1) loadHistory()
+                        AlertDialog.Builder(this).setTitle("导入完成")
+                            .setMessage("新增 ${imported.sessionCount} 次记录、${imported.sampleCount} 条读数、${imported.segmentCount} 个学习区间。")
+                            .setPositiveButton("确定", null).show()
+                    }.onFailure { failure ->
+                        android.util.Log.w("ChargeHistory", "History import failed", failure)
+                        AlertDialog.Builder(this).setTitle("无法导入这份备份")
+                            .setMessage("请选择充电伴侣的历史备份 JSON 文件。")
+                            .setPositiveButton("确定", null).show()
+                    }
+                }
+            }
+            return
+        }
         worker.execute {
             val result = runCatching {
                 contentResolver.openOutputStream(uri, "wt")?.use { store.exportCsv(it) } ?: error("无法打开保存位置")

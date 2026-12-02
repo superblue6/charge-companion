@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">充电伴侣</string>
+    <string name="island_service_name">充电伴侣 · 自绘充电岛</string>
+    <string name="island_service_description">仅在状态栏绘制本应用的充电信息和动画，不读取屏幕内容、不读取其他应用通知、不执行手势。锁屏及熄屏时隐藏。可随时在充电伴侣或系统设置中关闭。</string>
 </resources>

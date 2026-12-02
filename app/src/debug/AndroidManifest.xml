@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="io.github.superblue6.chargecompanion.debug.IslandPreviewActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:label="灵动岛模拟预览" />
+
+        <service
+            android:name="io.github.superblue6.chargecompanion.debug.IslandPreviewService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Debug-only, user-started static charging notification and Xiaomi island UI preview with clearly marked in-memory simulated values; persists while observing the home screen and ends through a visible stop action." />
+        </service>
+    </application>
+</manifest>
